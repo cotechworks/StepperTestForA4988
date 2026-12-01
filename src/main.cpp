@@ -90,7 +90,7 @@ void checkMotorReply() {
     mutex_exit(&commandMutex);
     if (finished) {
       inputState = InputState::Idle;
-      Serial.println("Move complete. Motor stopped (holding position).");
+      Serial.println("Move complete. Motor stopped (driver disabled).");
       Serial.println("Send config to configure the next move.");
     }
     return;
@@ -280,8 +280,9 @@ void loop1() {
     if (activeMode == 1) stepper.rotate(360);
     else {
       stepper.rotate(activeAngle);
+      stepper.disable();
       running = false;
-      // Leave ENABLE active to hold the reached position.
+      // Release motor excitation before reporting completion to core 0.
       mutex_enter_blocking(&commandMutex);
       finishedMoveId = activeMoveId;
       mutex_exit(&commandMutex);

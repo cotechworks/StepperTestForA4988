@@ -241,7 +241,7 @@ class StepperApp:
             self.status.set(line)
         elif line.startswith("Move complete."):
             self.device_state = "idle"
-            self.status.set("移動完了（位置保持中）")
+            self.status.set("移動完了（モーター励磁解除）")
         elif line.startswith(("Invalid value.", "STEP period", "Waiting for motor.")):
             self.pending = None
             self.status.set("装置の応答を確認し、必要に応じて再送信してください")
