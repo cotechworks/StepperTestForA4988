@@ -25,10 +25,12 @@ public:
 short motorSteps = 400;
 short microsteps = 8;
 float speed = 60;
+short mode = 1;
+double angle = 360;
 ConfigurableA4988 stepper(motorSteps, DIR_PIN, STEP_PIN, ENABLE_PIN, MS1_PIN, MS2_PIN, MS3_PIN);
 
-enum class InputState { MotorSteps, Microsteps, Speed, Starting, Running, Stopping };
-InputState inputState = InputState::MotorSteps;
+enum class InputState { Mode, MotorSteps, Microsteps, Speed, Angle, Starting, Running, Stopping, Idle };
+InputState inputState = InputState::Mode;
 char line[64];
 size_t lineLength = 0;
 bool overflow = false;
@@ -44,25 +46,32 @@ struct MotorRequest {
   short microsteps = 8;
   float rpm = 60;
   uint32_t id = 0;
+  short mode = 1;
+  double angle = 360;
 };
 MotorRequest motorRequest;
 uint32_t completedRequestId = 0;
+uint32_t finishedMoveId = 0;
 uint32_t pendingRequestId = 0; // Core 0 only.
 
 void requestMotor(MotorCommand command) {
   mutex_enter_blocking(&commandMutex);
-  motorRequest = {command, motorSteps, microsteps, speed, ++pendingRequestId};
+  motorRequest = {command, motorSteps, microsteps, speed, ++pendingRequestId, mode, angle};
   mutex_exit(&commandMutex);
 }
 
 void prompt() {
   switch (inputState) {
+    case InputState::Mode:
+      Serial.print("mode (1=speed, 2=position) ["); Serial.print(mode); break;
     case InputState::MotorSteps:
       Serial.print("MOTOR_STEPS (1..32767) ["); Serial.print(motorSteps); break;
     case InputState::Microsteps:
       Serial.print("MICROSTEPS (1,2,4,8,16) ["); Serial.print(microsteps); break;
     case InputState::Speed:
       Serial.print("speed RPM (0.1..300) ["); Serial.print(speed); break;
+    case InputState::Angle:
+      Serial.print("angle degrees (-360000..360000, relative) ["); Serial.print(angle); break;
     default: return;
   }
   Serial.println("]: enter value, or Enter to keep");
@@ -75,20 +84,33 @@ void startConfiguration() {
 }
 
 void checkMotorReply() {
+  if (inputState == InputState::Running && mode == 2) {
+    mutex_enter_blocking(&commandMutex);
+    bool finished = finishedMoveId == pendingRequestId;
+    mutex_exit(&commandMutex);
+    if (finished) {
+      inputState = InputState::Idle;
+      Serial.println("Move complete. Motor stopped (holding position).");
+      Serial.println("Send config to configure the next move.");
+    }
+    return;
+  }
   if (inputState != InputState::Starting && inputState != InputState::Stopping) return;
   mutex_enter_blocking(&commandMutex);
   bool completed = completedRequestId == pendingRequestId;
   mutex_exit(&commandMutex);
   if (!completed) return;
   if (inputState == InputState::Stopping) {
-    inputState = InputState::MotorSteps;
+    inputState = InputState::Mode;
     Serial.println("Motor stopped. Configure parameters.");
     prompt();
   } else {
     inputState = InputState::Running;
-    Serial.print("Running: MOTOR_STEPS="); Serial.print(motorSteps);
+    Serial.print("Running: mode="); Serial.print(mode);
+    Serial.print(", MOTOR_STEPS="); Serial.print(motorSteps);
     Serial.print(", MICROSTEPS="); Serial.print(microsteps);
     Serial.print(", speed="); Serial.print(speed); Serial.println(" RPM");
+    if (mode == 2) { Serial.print("Relative angle="); Serial.print(angle); Serial.println(" degrees"); }
     Serial.println("Send config to stop and configure.");
   }
 }
@@ -105,7 +127,7 @@ void handleLine() {
     return;
   }
 
-  if (inputState == InputState::Running) {
+  if (inputState == InputState::Running || inputState == InputState::Idle) {
     if (strcmp(value, "config") == 0) startConfiguration();
     else Serial.println("Send config to stop and configure.");
     return;
@@ -116,6 +138,10 @@ void handleLine() {
   bool valid = !*value || (end != value && *end == '\0' && isfinite(number));
   if (valid && *value) {
     switch (inputState) {
+      case InputState::Mode:
+        valid = number == 1 || number == 2;
+        if (valid) mode = static_cast<short>(number);
+        break;
       case InputState::MotorSteps:
         valid = number >= 1 && number <= 32767 && floor(number) == number;
         if (valid) motorSteps = static_cast<short>(number);
@@ -128,6 +154,11 @@ void handleLine() {
         valid = number >= 0.1 && number <= 300;
         if (valid) speed = static_cast<float>(number);
         break;
+      case InputState::Angle:
+        // Bound the move so the library's signed 32-bit step count cannot overflow.
+        valid = number >= -360000 && number <= 360000;
+        if (valid) angle = number;
+        break;
       default: break;
     }
   }
@@ -136,12 +167,18 @@ void handleLine() {
     prompt();
     return;
   }
-  if (inputState == InputState::MotorSteps) inputState = InputState::Microsteps;
+  if (inputState == InputState::Mode) inputState = InputState::MotorSteps;
+  else if (inputState == InputState::MotorSteps) inputState = InputState::Microsteps;
   else if (inputState == InputState::Microsteps) inputState = InputState::Speed;
   else {
     // Reject combinations that demand impractically short STEP periods.
     if (60000000.0 / motorSteps / microsteps / speed < 4.0) {
       Serial.println("STEP period must be >= 4 us. Enter a lower speed.");
+      prompt();
+      return;
+    }
+    if (inputState == InputState::Speed && mode == 2) {
+      inputState = InputState::Angle;
       prompt();
       return;
     }
@@ -200,6 +237,7 @@ void loop() {
     connected = true;
     Serial.println("Motor parameter setup (USB serial, 115200 baud)");
     if (inputState == InputState::Running) Serial.println("Send \"config\" to stop and configure.");
+    else if (inputState == InputState::Idle) Serial.println("Motor stopped. Send config to configure the next move.");
     else if (inputState == InputState::Starting || inputState == InputState::Stopping)
       Serial.println("Waiting for motor...");
     else prompt();
@@ -209,6 +247,9 @@ void loop() {
 
 void loop1() {
   static bool running = false;
+  static short activeMode = 1;
+  static double activeAngle = 360;
+  static uint32_t activeMoveId = 0;
   MotorRequest request;
   mutex_enter_blocking(&commandMutex);
   request = motorRequest;
@@ -225,12 +266,25 @@ void loop1() {
       stepper.setMicrostep(request.microsteps);
       stepper.setEnableActiveState(LOW);
       stepper.enable();
+      activeMode = request.mode;
+      activeAngle = request.angle;
+      activeMoveId = request.id;
       running = true;
     }
     mutex_enter_blocking(&commandMutex);
     completedRequestId = request.id;
     mutex_exit(&commandMutex);
   }
-  // Commands are processed between revolutions; rotate() manages STEP timing.
-  if (running) stepper.rotate(360);
+  // Commands are processed after rotate() returns; it manages STEP timing.
+  if (running) {
+    if (activeMode == 1) stepper.rotate(360);
+    else {
+      stepper.rotate(activeAngle);
+      running = false;
+      // Leave ENABLE active to hold the reached position.
+      mutex_enter_blocking(&commandMutex);
+      finishedMoveId = activeMoveId;
+      mutex_exit(&commandMutex);
+    }
+  }
 }
